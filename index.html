@@ -126,7 +126,7 @@ main{padding:14px}
 <div class="toast" id="toast"></div>
 <script>
 /* ============ الإعدادات الثابتة (من شيت «الورديات والإعدادات») ============ */
-const BUILD = "1.5-2026-12-18";
+const BUILD = "1.6-2026-12-18";
 const CFG = {
   std: { Iraqi: 8.5, Egyptian: 10 },      // ساعات الدوام المعتاد لكل جنسية
   stdDef: 8.5,                            // أي جنسية تانية = 8.5
@@ -216,13 +216,66 @@ const byCode = {}; EMP.forEach(e => byCode[e[0]] = { c:e[0], n:e[1], j:e[2], t:e
 /* ============ أمناء المخازن (من ملف amins.js) ============ */
 const AMINS = (window.AMINS && window.AMINS.length) ? window.AMINS : [{ code:"1001", name:"أمين مخزن تجريبي", pin:"1234", role:"keeper", demo:true }];
 const isAdmin = () => !!(S.sess && S.sess.role === "admin");
-/* الدخول بجوجل: هيتوصل هنا بعد ما نجهّز OAuth Client ID.
-   الدالة دي هتستقبل الـcredential من Google Identity Services، تتحقق منه،
-   وتدوّر على الإيميل في AMINS (نفس الملف) وترجّع الدور. */
+/* الأمناء: محليًا في الجهاز، أو على السيرفر (Apps Script) لما يتربط.
+   على السيرفر الأرقام السرية بتتحفظ هناك ومش بتنزل في الملف العام. */
+const Users = (function(){
+  const K = "uac_ot_users";
+  let mem = null, ls = true;
+  try { localStorage.setItem("__t","1"); localStorage.removeItem("__t"); } catch(e){ ls = false; }
+  const seed = () => (window.AMINS || []).map(a => ({ code:String(a.code), name:a.name, pin:String(a.pin || ""), role:a.role || "keeper", active:true, demo:!!a.demo }));
+  const read = () => {
+    if (!ls) return mem || seed();
+    try {
+      const v = localStorage.getItem(K);
+      if (!v) { const s0 = seed(); localStorage.setItem(K, JSON.stringify(s0)); return s0; }
+      return JSON.parse(v);
+    } catch(e){ return seed(); }
+  };
+  const write = v => { mem = v; if (ls) { try { localStorage.setItem(K, JSON.stringify(v)); } catch(e){} } };
+  return {
+    list: read,
+    find(code){ return read().find(u => String(u.code) === String(code)); },
+    add(u){ const v = read(); if (v.some(x => String(x.code) === String(u.code))) return { ok:false, err:"الكود ده مستخدم" }; v.push(u); write(v); return { ok:true }; },
+    set(code, patch){ const v = read(); const i = v.findIndex(x => String(x.code) === String(code)); if (i < 0) return { ok:false }; v[i] = Object.assign({}, v[i], patch); write(v); return { ok:true }; },
+    del(code){ write(read().filter(x => String(x.code) !== String(code))); return { ok:true }; }
+  };
+})();
 const Auth = {
-  googleReady: false,
-  clientId: "",
-  async google(){ return { ok:false, off:true }; }
+  async sha256(txt){
+    try {
+      const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(txt));
+      return [...new Uint8Array(h)].map(x => x.toString(16).padStart(2, "0")).join("");
+    } catch(e){ return ""; }
+  },
+  async login(code, pin){
+    code = String(code || "").trim(); pin = String(pin || "").trim();
+    if (!code || !pin) return { ok:false, err:"اكتب الكود والرقم السري" };
+    if (Sync.on()) {
+      const ts = Date.now(), h = await this.sha256(code + "|" + pin + "|" + ts);
+      const r = await Sync.call({ action:"login", code:code, ts:ts, h:h });
+      if (r && r.ok && r.name) return { ok:true, user:{ code:code, name:r.name, role:r.role || "keeper", token:r.token || "" } };
+      if (r && r.error) return { ok:false, err:"الكود أو الرقم السري غلط" };
+    }
+    const u = Users.find(code);
+    if (u && u.active !== false && String(u.pin) === pin) return { ok:true, user:u, local:true };
+    return { ok:false, err:"الكود أو الرقم السري غلط" };
+  }
+};
+const Admin = {
+  async addUser(u){
+    if (Sync.on()) await Sync.call({ action:"user.add", token:(S.sess || {}).token || "", code:u.code, name:u.name, pin:u.pin, role:u.role });
+    return Users.add({ code:u.code, name:u.name, pin:u.pin, role:u.role, active:true });
+  },
+  async toggle(code){
+    const u = Users.find(code); if (!u) return;
+    const next = u.active === false;
+    if (Sync.on()) await Sync.call({ action:"user.set", token:(S.sess || {}).token || "", code:code, active:next ? "1" : "0" });
+    Users.set(code, { active:next });
+  },
+  async del(code){
+    if (Sync.on()) await Sync.call({ action:"user.del", token:(S.sess || {}).token || "", code:code });
+    Users.del(code);
+  }
 };
 const roleName = r => r === "admin" ? "أدمن" : "أمين مخزن";
 const Sess = {
@@ -267,7 +320,7 @@ const pLabel = p => CFG.pStart + " " + MONTHS[p.s.getMonth()] + " – " + CFG.pE
 /* ============ الإعدادات القابلة للتعديل + التخزين ============ */
 const Cfg = (function(){
   const K = "uac_ot_cfg";
-  const DEF = { syncUrl:"", amin:"", days:30, hpd:8.5, mult:1.0, cur:"د.ع", sal:{} };
+  const DEF = { syncUrl:"", amin:"", days:30, hpd:8.5, mult:1.5, cur:"د.ع", sal:{} };
   let mem = Object.assign({}, DEF), ls = true;
   try { localStorage.setItem("__t","1"); localStorage.removeItem("__t"); } catch(e){ ls = false; }
   const read = () => { if (!ls) return mem; try { return Object.assign({}, DEF, JSON.parse(localStorage.getItem(K)||"{}")); } catch(e){ return Object.assign({}, DEF); } };
@@ -298,7 +351,7 @@ const Store = (function(){
   };
 })();
 
-/* ============ المزامنة مع جوجل شيت (Apps Script web app) ============ */
+/* ============ نقطة الاستقبال (Apps Script web app) ============ */
 const Sync = {
   url(){ return String(Cfg.get().syncUrl || "").trim(); },
   on(){ return /^https:\/\/script\.google\.com\//.test(this.url()); },
@@ -310,6 +363,21 @@ const Sync = {
         body: JSON.stringify(Object.assign({ type:"ot" }, rec)) });
       return { ok:true };                        // no-cors: الطلب اتبعت، التأكيد من السحب
     } catch(e){ return { ok:false, err:String(e) }; }
+  },
+  call(params){
+    const url = this.url();
+    if (!this.on()) return Promise.resolve({ ok:false, off:true });
+    const q = Object.keys(params).map(k => k + "=" + encodeURIComponent(params[k] == null ? "" : params[k])).join("&");
+    return new Promise(res => {
+      const cb = "otcb" + Date.now().toString(36), sc = document.createElement("script");
+      let done = false;
+      const clean = () => { try { delete window[cb]; } catch(e){ window[cb] = null; } if (sc.parentNode) sc.remove(); };
+      window[cb] = d => { done = true; clean(); res(d || { ok:false }); };
+      sc.onerror = () => { if (!done) { done = true; clean(); res({ ok:false, err:"network" }); } };
+      setTimeout(() => { if (!done) { done = true; clean(); res({ ok:false, err:"timeout" }); } }, 15000);
+      sc.src = url + (url.indexOf("?") >= 0 ? "&" : "?") + q + "&callback=" + cb;
+      document.body.appendChild(sc);
+    });
   },
   pull(){
     const url = this.url();
@@ -329,7 +397,7 @@ const Sync = {
 
 /* ============ الحالة ============ */
 const S = { view:"home", q:"", emp:null, date:ymd(new Date()), shift:"m", tin:"08:00", tout:"16:30", note:"", pOff:0,
-            repEmp:null, inqCode:null, inqQ:"", salary:"", recs:[], cfg:Cfg.get(), syncMsg:"", syncing:false, sess:Sess.get(), loginErr:"" };
+            repEmp:null, inqCode:null, inqQ:"", salary:"", recs:[], cfg:Cfg.get(), syncMsg:"", syncing:false, sess:Sess.get(), loginErr:"", usrForm:false };
 const SEP = "──────────";
 async function load(){ S.recs = await Store.list(); S.cfg = Cfg.get(); }
 const hasDemo = () => S.recs.some(r => r.demo);
@@ -363,19 +431,14 @@ const demoBanner = () => hasDemo() ? `<div class="tap" style="width:100%;justify
 
 /* ============ الدخول ============ */
 function login(){
-  const demo = AMINS.find(a => a.demo);
+  const demo = (window.AMINS || []).filter(a => a.demo);
   return `<div class="card gold"><div class="nm">تسجيل الدخول</div>
-    <div class="desc">ادخل بحسابك قبل أي تسجيل. كل سجل بيتحفظ باسم اللي سجّله ووقته والجهاز اللي اتسجل منه.</div></div>
-  <button class="btn" data-act="glogin" style="background:#fff;color:#1f1f1f;display:flex;align-items:center;justify-content:center;gap:10px">
-    <span style="width:22px;height:22px;border-radius:50%;background:#4285F4;color:#fff;font-weight:900;display:inline-flex;align-items:center;justify-content:center;font-size:13px">G</span>
-    الدخول بحساب جوجل</button>
-  <div class="hint" style="text-align:center">هيتفعّل بعد ربط حساب خالد (خطوة الإعداد).</div>
-  <div class="hint" style="text-align:center;margin:14px 0 10px">— أو دخول محلي مؤقت —</div>
+    <div class="desc">ادخل بالكود والرقم السري اللي خدتهم من خالد. الجلسة بتفضل مفتوحة على الموبايل بعد كده.</div></div>
   <div class="field"><label>كود الأمين</label><input id="lcode" inputmode="numeric" autocomplete="off" placeholder="1001"></div>
   <div class="field"><label>الرقم السري (PIN)</label><input id="lpin" type="password" inputmode="numeric" autocomplete="off" placeholder="••••"></div>
   ${S.loginErr ? `<div class="warn"><b>${esc(S.loginErr)}</b></div>` : ""}
-  <button class="btn ghost" data-act="dologin">دخول مؤقت</button>
-  ${demo ? `<div class="info">نسخة تجريبية — دخول الأمين التجريبي: كود <b class="ltr">${esc(demo.code)}</b> · PIN <b class="ltr">${esc(demo.pin)}</b>.<br>الأدمن: كود <b class="ltr">2001</b> · PIN <b class="ltr">5678</b>. الحسابات في ملف <b class="ltr">amins.js</b>.</div>` : ""}`;
+  <button class="btn gold" data-act="dologin">دخول</button>
+  ${demo.length ? `<div class="info">نسخة تجريبية — ${demo.map(d => "كود <b class=\"ltr\">" + esc(d.code) + "</b> · PIN <b class=\"ltr\">" + esc(d.pin) + "</b>").join(" · ")}</div>` : ""}`;
 }
 
 /* ============ الرئيسية ============ */
@@ -560,14 +623,43 @@ function recordsView(){
   return out;
 }
 
-/* ============ الإعدادات والمزامنة ============ */
+/* ============ إدارة الأمناء (أدمن) ============ */
+function usersView(){
+  if (!isAdmin()) return `<button class="back" data-act="home">→ رجوع</button><div class="empty">الشاشة دي للأدمن بس</div>`;
+  const list = Users.list();
+  const rows = list.map(u => `<div class="lrow">
+      <div class="g"><div class="t">${esc(u.name)}${u.active === false ? ' <span class="tap" style="padding:2px 6px;font-size:10px">موقوف</span>' : ""}</div>
+        <div class="s"><span class="ltr">${esc(u.code)}</span> · ${roleName(u.role)}</div></div>
+      <button class="chip" style="flex:none;padding:9px 11px;font-size:12px" data-act="utoggle" data-c="${esc(u.code)}">${u.active === false ? "تشغيل" : "إيقاف"}</button>
+      <button class="del" data-act="udel" data-c="${esc(u.code)}">✕</button></div>`).join("");
+  const form = S.usrForm
+    ? `<div class="card">
+        <div class="field"><label>الاسم</label><input id="uName" type="text" placeholder="أمين مخزن الخط ٢"></div>
+        <div class="two">
+          <div class="field"><label>الكود</label><input id="uCode" inputmode="numeric" placeholder="1002"></div>
+          <div class="field"><label>الرقم السري</label><input id="uPin" inputmode="numeric" placeholder="4 أرقام"></div>
+        </div>
+        <div class="field"><label>الصلاحية</label><select id="uRole"><option value="keeper">أمين مخزن</option><option value="admin">أدمن</option></select></div>
+        <button class="btn gold" data-act="uaddsave">حفظ</button>
+        <button class="btn ghost" data-act="ucancel">إلغاء</button>
+      </div>`
+    : `<button class="btn gold" data-act="uadd">+ إضافة أمين</button>`;
+  return `<button class="back" data-act="go" data-v="settings">→ رجوع</button>
+  <div class="hint">إدارة الأمناء — الأدمن بس. الكود والرقم السري اللي بتديهم للأمين بيدخل بيهم مرة واحدة.</div>
+  ${rows}
+  ${form}
+  <div class="info">${Sync.on() ? "الحسابات متحفوظة على السيرفر، ومفيش أرقام سرية في أي ملف عام." : "دلوقتي الحسابات محفوظة على الجهاز ده (وضع تجربة). لما Apps Script يتربط، التحقق من الكود والرقم السري هيبقى على السيرفر والأرقام مش هتكون في الملف العام."}</div>`;
+}
+
+/* ============ الإعدادات ============ */
 function settings(){
   const c = S.cfg;
   return `<button class="back" data-act="home">→ رجوع</button>
   ${demoBanner()}
   <div class="srow"><b>الأمين المسجّل</b><span class="v2">${esc((S.sess || {}).name || "—")} · <span class="ltr">${esc((S.sess || {}).code || "")}</span></span></div>
   <div class="srow"><b>الصلاحية</b><span class="v2">${roleName((S.sess || {}).role)}</span></div>
-  <div class="srow"><b>الحساب</b><span class="v2">${esc((S.sess || {}).email || "دخول محلي مؤقت")}</span></div>
+  ${isAdmin() ? `<button class="btn ghost" data-act="go" data-v="users">إدارة الأمناء</button>` : ""}
+
   <div class="srow"><b>الجهاز</b><span class="v2">${DEV}</span></div>
   <div class="hint">معادلة الراتب (قابلة للتعديل لحد ما خالد يأكدها)</div>
   <div class="two">
@@ -652,7 +744,7 @@ function render(){
   const mt = document.getElementById("modeTxt");
   if (mt) mt.textContent = S.sess ? S.sess.name : "غير مسجّل";
   if (!S.sess) { document.getElementById("app").innerHTML = login(); window.scrollTo(0, 0); return; }
-  const map = { home, search, reg, report, emp:empView, records:recordsView, inq, inqemp:inqEmp, settings };
+  const map = { home, search, reg, report, emp:empView, records:recordsView, inq, inqemp:inqEmp, settings, users:usersView };
   document.getElementById("app").innerHTML = (map[S.view] || home)();
   window.scrollTo(0, 0);
 }
@@ -759,16 +851,34 @@ document.addEventListener("click", async ev => {
   else if (act === "dologin") {
     const code = (document.getElementById("lcode") || {}).value || "";
     const pin  = (document.getElementById("lpin") || {}).value || "";
-    const a = AMINS.find(x => String(x.code) === code.trim() && String(x.pin) === pin.trim());
-    if (!a) { S.loginErr = "الكود أو الرقم السري غلط"; render(); return; }
-    S.sess = { code:a.code, name:a.name, email:a.email || "", role:(a.role || "keeper"), at:Date.now() }; Sess.set(S.sess);
+    toast("بيدخل…");
+    const r = await Auth.login(code, pin);
+    if (!r.ok) { S.loginErr = r.err || "الكود أو الرقم السري غلط"; render(); return; }
+    const a = r.user;
+    S.sess = { code:a.code, name:a.name, role:(a.role || "keeper"), token:a.token || "", at:Date.now() };
+    Sess.set(S.sess);
     S.loginErr = ""; S.view = (a.role === "admin") ? "home" : "search"; S.q = ""; render();
     if (S.view === "search") focusQ("q");
     toast("أهلاً " + a.name);
   }
-  else if (act === "glogin") { toast("الدخول بجوجل هيتفعّل بعد ربط الحساب — استخدم الدخول المؤقت دلوقتي"); }
   else if (act === "logout") { Sess.clear(); S.sess = null; S.view = "home"; render(); }
   else if (act === "cleardemo") { await Store.clearDemo(); await load(); render(); toast("اتمسحت السجلات التجريبية"); }
+  else if (act === "uadd") { S.usrForm = true; render(); }
+  else if (act === "ucancel") { S.usrForm = false; render(); }
+  else if (act === "uaddsave") {
+    const name = (document.getElementById("uName") || {}).value || "";
+    const code = (document.getElementById("uCode") || {}).value || "";
+    const pin  = (document.getElementById("uPin") || {}).value || "";
+    const role = (document.getElementById("uRole") || {}).value || "keeper";
+    if (!name.trim() || !code.trim() || !pin.trim()) { toast("كمّل الاسم والكود والرقم السري"); return; }
+    const r = await Admin.addUser({ code:code.trim(), name:name.trim(), pin:pin.trim(), role:role });
+    if (!r.ok) { toast(r.err || "مقدرتش أضيف"); return; }
+    S.usrForm = false; render(); toast("اتضاف الأمين ✓");
+  }
+  else if (act === "utoggle") { await Admin.toggle(el.dataset.c); render(); toast("اتغيّرت الحالة"); }
+  else if (act === "udel") {
+    if (confirm("تشيل الأمين ده؟")) { await Admin.del(el.dataset.c); render(); toast("اتشال"); }
+  }
 });
 
 function onEdit(ev){
